@@ -97,7 +97,30 @@ class MusicPlayer:
                 if self.voice_client.channel != channel:
                     await self.voice_client.move_to(channel)
                 return
-            self.voice_client = await channel.connect(self_deaf=True)
+            self.voice_client = await channel.connect(self_deaf=False)
+            # Voice connect can finish before Discord's DAVE encryption
+            # transition is ready. Packets sent in that window are silently
+            # discarded by the voice server.
+            await asyncio.sleep(2)
+            connection = self.voice_client._connection
+            if connection.dave_protocol_version:
+                for _ in range(80):
+                    if connection.can_encrypt:
+                        break
+                    await asyncio.sleep(0.1)
+            state = getattr(self.guild.me, "voice", None)
+            if state:
+                print(
+                    f"[VOICE] mute={state.mute} deaf={state.deaf} "
+                    f"self_mute={state.self_mute} self_deaf={state.self_deaf}",
+                    flush=True,
+                )
+            print(
+                f"[VOICE] mode={self.voice_client.mode} "
+                f"dave_version={connection.dave_protocol_version} "
+                f"dave_ready={connection.can_encrypt} latency={self.voice_client.latency}",
+                flush=True,
+            )
 
     def _after_playback(self, error: Optional[Exception]):
         if error:
@@ -163,14 +186,17 @@ class MusicPlayer:
                 played = False
                 for attempt in range(2):
                     try:
-                        if attempt and self.resolve_track:
+                        if self.resolve_track and (attempt or self.current.url == self.current.webpage_url):
                             refreshed = await self.resolve_track(self.current)
                             self.current.url = refreshed.url
                         self._playback_error = None
                         self._skip_requested = False
-                        print(f"[PLAYER] Starting: {self.current.title} ({self.current.webpage_url})")
-                        source = discord.FFmpegPCMAudio(
+                        print(f"[PLAYER] Starting: {self.current.title} ({self.current.webpage_url})", flush=True)
+                        # Send Opus directly to Discord. This avoids depending on
+                        # a system libopus encoder for raw PCM frames.
+                        source = discord.FFmpegOpusAudio(
                             self.current.url,
+                            bitrate=128,
                             before_options=FFMPEG_BEFORE_OPTS,
                             options=FFMPEG_OPTS
                         )

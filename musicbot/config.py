@@ -39,6 +39,8 @@ YTDL_OPTS = {
     "nocheckcertificate": True,
     "cachedir": False,
     "skip_download": True,
+    # Node is bundled in the Docker image for YouTube's JS challenges.
+    "js_runtimes": {"node": {}},
 }
 
 if YTDLP_COOKIES and os.path.isfile(YTDLP_COOKIES):

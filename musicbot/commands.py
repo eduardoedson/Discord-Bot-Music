@@ -42,20 +42,23 @@ def register_commands(bot: discord.Client):
         if not track: return ""
         duration = track.duration or 0
         if duration:
-            elapsed = min(elapsed, duration); filled = min(18, int(elapsed / duration * 18))
-            bar = "━" * filled + "🔵" + "─" * (18 - filled)
-        else: bar = "🔵" + "─" * 18
-        state = "⏸️" if player.voice_client and player.voice_client.is_paused() else "▶️"
-        return f"{state} `{fmt_duration(elapsed)}` {bar} `{fmt_duration(track.duration)}`"
+            elapsed = min(elapsed, duration)
+            percent = min(100, int(elapsed / duration * 100))
+        else: percent = 0
+        state = "Pausado" if player.voice_client and player.voice_client.is_paused() else "Reproduzindo"
+        return f"**{state}** · `{fmt_duration(elapsed)} / {fmt_duration(track.duration)}` · {percent}%"
 
     def now_embed(player):
         track = player.current
-        emb = discord.Embed(title=f"▶️  {track.title}", url=track.webpage_url, description=progress(player),
+        next_track = player.snapshot_queue()[0] if player.queue.qsize() else None
+        emb = discord.Embed(title=track.title, url=track.webpage_url,
+                            description=f"**{track.uploader or 'Canal desconhecido'}**",
                             color=0x57F287, timestamp=utcnow())
         emb.set_author(name="Tocando agora")
-        emb.add_field(name="Canal", value=track.uploader or "Desconhecido", inline=True)
         emb.add_field(name="Duração", value=f"`{fmt_duration(track.duration)}`", inline=True)
-        emb.add_field(name="Na fila", value=f"`{player.queue.qsize()}` faixa(s)", inline=True)
+        emb.add_field(name="Fila", value=f"`{player.queue.qsize()}` música(s)", inline=True)
+        emb.add_field(name="Próxima", value=(next_track.title[:35] + "…" if next_track and len(next_track.title) > 35
+                                              else next_track.title if next_track else "Nenhuma"), inline=True)
         if track.thumbnail: emb.set_image(url=track.thumbnail)
         emb.set_footer(text=f"Pedido por {track.requester_name}", icon_url=avatar(track))
         return emb
@@ -84,7 +87,7 @@ def register_commands(bot: discord.Client):
             for offset, track in enumerate(chunk):
                 idx = page * per_page + offset; title = track.title if len(track.title) <= 64 else track.title[:61] + "…"
                 eta = f"<t:{int(time.time() + waits[idx])}:R>" if waits[idx] is not None else "sem previsão"
-                rows.append(f"`{idx+1:02}` [**{title}**]({track.webpage_url})\n　└ `{fmt_duration(track.duration)}` · {track.requester.mention} · {eta}")
+                rows.append(f"`{idx+1:02}` [**{title}**]({track.webpage_url}) · `{fmt_duration(track.duration)}`\n　└ {track.requester.mention} · começa {eta}")
             emb.add_field(name=f"A seguir · {len(pending)} faixa(s)", value="\n".join(rows), inline=False)
         else: emb.add_field(name="A seguir", value="Fila vazia — use `/play` para adicionar uma música.", inline=False)
         labels = {"off": "desligado", "track": "música", "queue": "fila"}
@@ -107,25 +110,49 @@ def register_commands(bot: discord.Client):
         @discord.ui.button(label="Próxima", emoji="▶️", style=discord.ButtonStyle.secondary)
         async def next(self, interaction, button): self.page += 1; self.sync(); await interaction.response.edit_message(embed=queue_embed(self.player, self.page), view=self)
 
+    def queue_view(player):
+        """Only show pagination controls when there is another page."""
+        return QueueView(player) if player.queue.qsize() > 6 else None
+
     class PlayerControls(discord.ui.View):
         def __init__(self, player): super().__init__(timeout=900); self.player = player
-        @discord.ui.button(emoji="⏯️", label="Pausar/Continuar", style=discord.ButtonStyle.primary)
+        @discord.ui.button(label="Pausar / continuar", style=discord.ButtonStyle.secondary)
         async def toggle(self, interaction, button):
             if not await same_voice(interaction, self.player): return
             self.player.resume() if self.player.voice_client.is_paused() else self.player.pause()
             await interaction.response.edit_message(embed=now_embed(self.player), view=self)
-        @discord.ui.button(emoji="⏭️", label="Pular", style=discord.ButtonStyle.secondary)
+        @discord.ui.button(label="Pular", style=discord.ButtonStyle.secondary)
         async def skip_button(self, interaction, button):
             if not await same_voice(interaction, self.player): return
             self.player.skip(); await interaction.response.send_message("⏭️ Música pulada.", ephemeral=True)
-        @discord.ui.button(emoji="⏹️", label="Parar", style=discord.ButtonStyle.danger)
+        @discord.ui.button(label="Parar", style=discord.ButtonStyle.danger)
         async def stop_button(self, interaction, button):
             if not await same_voice(interaction, self.player): return
             count = self.player.clear_queue(); self.player.skip()
             await interaction.response.send_message(f"⏹️ Reprodução parada e {count} faixa(s) removida(s).", ephemeral=True)
-        @discord.ui.button(emoji="📜", label="Fila", style=discord.ButtonStyle.secondary)
+        @discord.ui.button(label="Fila", style=discord.ButtonStyle.secondary)
         async def queue_button(self, interaction, button):
-            await interaction.response.send_message(embed=queue_embed(self.player), view=QueueView(self.player), ephemeral=True)
+            await interaction.response.send_message(embed=queue_embed(self.player), view=queue_view(self.player), ephemeral=True)
+
+    async def play_test_tone(interaction, player):
+        if player.voice_client.is_playing() or player.voice_client.is_paused() or player.current:
+            return await interaction.response.send_message(
+                "Pare a reprodução atual antes de executar o teste.", ephemeral=True)
+        source = discord.FFmpegOpusAudio(
+            "sine=frequency=440:sample_rate=48000:duration=5",
+            bitrate=96, before_options="-f lavfi", options="-vn")
+        def finished(error):
+            print(f"[AUDIO TEST] finished error={error!r}", flush=True)
+        player.voice_client.play(source, after=finished)
+        await interaction.response.send_message(
+            "Teste iniciado. Você deve ouvir um tom contínuo durante 5 segundos.", ephemeral=True)
+
+    class AudioTestView(discord.ui.View):
+        def __init__(self, player): super().__init__(timeout=120); self.player = player
+        @discord.ui.button(label="Testar áudio", style=discord.ButtonStyle.primary)
+        async def test_button(self, interaction, button):
+            if not await same_voice(interaction, self.player): return
+            await play_test_tone(interaction, self.player)
 
     def configure(player, channel):
         async def started(track):
@@ -148,9 +175,12 @@ def register_commands(bot: discord.Client):
     async def join(interaction):
         member = interaction.user
         if not isinstance(member, discord.Member) or not member.voice: return await interaction.response.send_message("⚠️ Você precisa estar em um canal de voz.", ephemeral=True)
+        await interaction.response.defer(ephemeral=True, thinking=True)
         player = get_player(interaction.guild); configure(player, interaction.channel)
         await player.ensure_connected(member.voice.channel); await player.start()
-        await interaction.response.send_message(f"✅ Entrei em **{member.voice.channel.name}**.")
+        await interaction.followup.send(
+            f"Entrei em **{member.voice.channel.name}**.",
+            view=AudioTestView(player), ephemeral=True)
 
     @bot.tree.command(name="play", description="Toca uma música do YouTube pelo nome ou URL.")
     @app_commands.describe(query="Nome da música ou URL do YouTube")
@@ -183,7 +213,7 @@ def register_commands(bot: discord.Client):
     async def leave(interaction): await get_player(interaction.guild).stop(); await interaction.response.send_message("👋 Saí do canal e resetei o player.")
     @bot.tree.command(name="queue", description="Mostrar a fila paginada.")
     async def show_queue(interaction):
-        player = get_player(interaction.guild); await interaction.response.send_message(embed=queue_embed(player), view=QueueView(player))
+        player = get_player(interaction.guild); await interaction.response.send_message(embed=queue_embed(player), view=queue_view(player))
 
     @bot.tree.command(name="remove", description="Remover uma música da fila.")
     async def remove(interaction, position: app_commands.Range[int, 1]):
@@ -215,3 +245,15 @@ def register_commands(bot: discord.Client):
         player = get_player(interaction.guild)
         if not player.current: return await interaction.response.send_message("ℹ️ Nada tocando no momento.", ephemeral=True)
         await interaction.response.send_message(embed=now_embed(player), view=PlayerControls(player))
+
+    @bot.tree.command(name="testaudio", description="Testar a saída de áudio do bot por 5 segundos.")
+    async def test_audio(interaction):
+        member = interaction.user
+        if not isinstance(member, discord.Member) or not member.voice:
+            return await interaction.response.send_message("Entre em um canal de voz primeiro.", ephemeral=True)
+        player = get_player(interaction.guild)
+        await player.ensure_connected(member.voice.channel)
+        if player.voice_client.is_playing() or player.voice_client.is_paused() or player.current:
+            return await interaction.response.send_message(
+                "Pare a reprodução atual antes de executar o teste.", ephemeral=True)
+        await play_test_tone(interaction, player)
