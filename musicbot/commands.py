@@ -1,217 +1,217 @@
 # -*- coding: utf-8 -*-
-
 import asyncio
-from typing import List
+import time
+from types import SimpleNamespace
+from typing import Optional
 import discord
 from discord import app_commands
 from discord.utils import utcnow
-from .player import MusicPlayer, Track, fmt_duration
+from .config import DATABASE_PATH
 from .extractor import extract_track
+from .player import MusicPlayer, Track, fmt_duration
+from .storage import MusicStorage
 
 
 def register_commands(bot: discord.Client):
-    # Helper to get/create a per-guild MusicPlayer
-    def get_player(guild: discord.Guild) -> MusicPlayer:
-        if not hasattr(bot, "_players"):
-            setattr(bot, "_players", {})
-        players = getattr(bot, "_players")
+    storage = MusicStorage(DATABASE_PATH)
+
+    def track_from_data(guild, data):
+        requester = guild.get_member(int(data["requester_id"])) or SimpleNamespace(
+            id=int(data["requester_id"]), display_name=data.get("requester_name", "Desconhecido"),
+            mention=f"<@{data['requester_id']}>", display_avatar=SimpleNamespace(url=None))
+        return Track(title=data["title"], url=data["webpage_url"], webpage_url=data["webpage_url"],
+                     duration=data.get("duration"), requester=requester, requester_name=data.get("requester_name"),
+                     uploader=data.get("uploader", "Desconhecido"), thumbnail=data.get("thumbnail", ""),
+                     source=data.get("source", "youtube"))
+
+    def get_player(guild):
+        if not hasattr(bot, "_players"): setattr(bot, "_players", {})
+        players = bot._players
         if guild.id not in players:
-            players[guild.id] = MusicPlayer(bot, guild)
+            player = MusicPlayer(bot, guild, storage)
+            for data in storage.load_queue(guild.id): player.queue.put_nowait(track_from_data(guild, data))
+            async def resolver(track): return await extract_track(track.webpage_url, requester=track.requester)
+            player.resolve_track = resolver
+            players[guild.id] = player
         return players[guild.id]
 
-    def build_now_playing_embed(track: Track) -> discord.Embed:
-        """
-        Build a 'Now playing' embed (visual style requested):
-        - Title (clickable to the original page)
-        - Static progress line: 0:00 | 🔵──── | DURATION
-        - Fields: Autor (uploader), Source, Duração
-        - Image (thumbnail)
-        - Footer with timestamp + who added the track
-        """
-        dur = fmt_duration(track.duration)
-        progress_line = f"0:00  | 🔵──────────────────────── | {dur}"
-        title = track.title
+    def avatar(track): return getattr(getattr(track.requester, "display_avatar", None), "url", None)
 
-        emb = discord.Embed(
-            title=title,
-            url=track.webpage_url,
-            description=progress_line,
-            color=discord.Color.green(),
-            timestamp=utcnow(),  # footer datetime
-        )
-        emb.add_field(name="Autor", value=track.uploader or "Desconhecido", inline=True)
-        emb.add_field(name="Source", value=track.source or "youtube", inline=True)
-        emb.add_field(name="Duração", value=dur, inline=True)
+    def progress(player):
+        track, elapsed = player.current, player.elapsed()
+        if not track: return ""
+        duration = track.duration or 0
+        if duration:
+            elapsed = min(elapsed, duration); filled = min(18, int(elapsed / duration * 18))
+            bar = "━" * filled + "🔵" + "─" * (18 - filled)
+        else: bar = "🔵" + "─" * 18
+        state = "⏸️" if player.voice_client and player.voice_client.is_paused() else "▶️"
+        return f"{state} `{fmt_duration(elapsed)}` {bar} `{fmt_duration(track.duration)}`"
 
-        if track.thumbnail:
-            emb.set_image(url=track.thumbnail)
-
-        # Footer: show who added it
-        emb.set_footer(text=f"Adicionado por {track.requester.display_name}")
+    def now_embed(player):
+        track = player.current
+        emb = discord.Embed(title=f"▶️  {track.title}", url=track.webpage_url, description=progress(player),
+                            color=0x57F287, timestamp=utcnow())
+        emb.set_author(name="Tocando agora")
+        emb.add_field(name="Canal", value=track.uploader or "Desconhecido", inline=True)
+        emb.add_field(name="Duração", value=f"`{fmt_duration(track.duration)}`", inline=True)
+        emb.add_field(name="Na fila", value=f"`{player.queue.qsize()}` faixa(s)", inline=True)
+        if track.thumbnail: emb.set_image(url=track.thumbnail)
+        emb.set_footer(text=f"Pedido por {track.requester_name}", icon_url=avatar(track))
         return emb
 
-    @bot.tree.command(name="join", description="Entrar no seu canal de voz.")
-    async def join(interaction: discord.Interaction):
+    def queued_embed(track, position, wait):
+        starts = f"<t:{int(time.time() + wait)}:R>" if wait is not None else "sem previsão"
+        emb = discord.Embed(title="✅ Adicionada à fila", description=f"[**{track.title}**]({track.webpage_url})", color=0x5865F2)
+        emb.add_field(name="Posição", value=f"`#{position}`"); emb.add_field(name="Duração", value=f"`{fmt_duration(track.duration)}`")
+        emb.add_field(name="Começa", value=starts); emb.set_footer(text=f"Pedido por {track.requester_name}", icon_url=avatar(track))
+        if track.thumbnail: emb.set_thumbnail(url=track.thumbnail)
+        return emb
+
+    def queue_embed(player, page=0):
+        pending, per_page = player.snapshot_queue(), 6
+        pages = max(1, (len(pending) + per_page - 1) // per_page); page = max(0, min(page, pages - 1))
+        emb = discord.Embed(title="🎶 Fila de reprodução", color=0x5865F2)
+        emb.description = (f"**Tocando agora**\n[▶ {player.current.title}]({player.current.webpage_url})\n{progress(player)}"
+                           if player.current else "*Nada tocando no momento.*")
+        chunk = pending[page * per_page:(page + 1) * per_page]
+        if chunk:
+            waits, running = [], player.estimated_wait([])
+            for queued in pending:
+                waits.append(running)
+                if running is not None: running = running + queued.duration if queued.duration is not None else None
+            rows = []
+            for offset, track in enumerate(chunk):
+                idx = page * per_page + offset; title = track.title if len(track.title) <= 64 else track.title[:61] + "…"
+                eta = f"<t:{int(time.time() + waits[idx])}:R>" if waits[idx] is not None else "sem previsão"
+                rows.append(f"`{idx+1:02}` [**{title}**]({track.webpage_url})\n　└ `{fmt_duration(track.duration)}` · {track.requester.mention} · {eta}")
+            emb.add_field(name=f"A seguir · {len(pending)} faixa(s)", value="\n".join(rows), inline=False)
+        else: emb.add_field(name="A seguir", value="Fila vazia — use `/play` para adicionar uma música.", inline=False)
+        labels = {"off": "desligado", "track": "música", "queue": "fila"}
+        emb.set_footer(text=f"Página {page+1}/{pages} • Loop: {labels[player.loop_mode]}")
+        return emb
+
+    async def same_voice(interaction, player):
         member = interaction.user
-        if not isinstance(member, discord.Member) or not member.voice or not member.voice.channel:
-            return await interaction.response.send_message("⚠️ Você precisa estar em um canal de voz.", ephemeral=True)
-        player = get_player(interaction.guild)
-        await player.ensure_connected(member.voice.channel)
-        await player.start()
+        ok = isinstance(member, discord.Member) and member.voice and player.voice_client and member.voice.channel == player.voice_client.channel
+        if not ok: await interaction.response.send_message("⚠️ Entre no mesmo canal de voz para usar os controles.", ephemeral=True)
+        return bool(ok)
+
+    class QueueView(discord.ui.View):
+        def __init__(self, player, page=0): super().__init__(timeout=180); self.player, self.page = player, page; self.sync()
+        def sync(self):
+            pages = max(1, (self.player.queue.qsize() + 5) // 6); self.page = max(0, min(self.page, pages - 1))
+            self.previous.disabled = self.page == 0; self.next.disabled = self.page >= pages - 1
+        @discord.ui.button(label="Anterior", emoji="◀️", style=discord.ButtonStyle.secondary)
+        async def previous(self, interaction, button): self.page -= 1; self.sync(); await interaction.response.edit_message(embed=queue_embed(self.player, self.page), view=self)
+        @discord.ui.button(label="Próxima", emoji="▶️", style=discord.ButtonStyle.secondary)
+        async def next(self, interaction, button): self.page += 1; self.sync(); await interaction.response.edit_message(embed=queue_embed(self.player, self.page), view=self)
+
+    class PlayerControls(discord.ui.View):
+        def __init__(self, player): super().__init__(timeout=900); self.player = player
+        @discord.ui.button(emoji="⏯️", label="Pausar/Continuar", style=discord.ButtonStyle.primary)
+        async def toggle(self, interaction, button):
+            if not await same_voice(interaction, self.player): return
+            self.player.resume() if self.player.voice_client.is_paused() else self.player.pause()
+            await interaction.response.edit_message(embed=now_embed(self.player), view=self)
+        @discord.ui.button(emoji="⏭️", label="Pular", style=discord.ButtonStyle.secondary)
+        async def skip_button(self, interaction, button):
+            if not await same_voice(interaction, self.player): return
+            self.player.skip(); await interaction.response.send_message("⏭️ Música pulada.", ephemeral=True)
+        @discord.ui.button(emoji="⏹️", label="Parar", style=discord.ButtonStyle.danger)
+        async def stop_button(self, interaction, button):
+            if not await same_voice(interaction, self.player): return
+            count = self.player.clear_queue(); self.player.skip()
+            await interaction.response.send_message(f"⏹️ Reprodução parada e {count} faixa(s) removida(s).", ephemeral=True)
+        @discord.ui.button(emoji="📜", label="Fila", style=discord.ButtonStyle.secondary)
+        async def queue_button(self, interaction, button):
+            await interaction.response.send_message(embed=queue_embed(self.player), view=QueueView(self.player), ephemeral=True)
+
+    def configure(player, channel):
+        async def started(track):
+            if channel:
+                controls = PlayerControls(player)
+                message = await channel.send(embed=now_embed(player), view=controls)
+
+                async def update_progress():
+                    while player.current is track:
+                        await asyncio.sleep(10)
+                        if player.current is not track: break
+                        try: await message.edit(embed=now_embed(player), view=controls)
+                        except (discord.NotFound, discord.Forbidden): break
+                bot.loop.create_task(update_progress())
+        async def failed(track, error):
+            if channel: await channel.send(f"⚠️ Não consegui reproduzir **{track.title}** e pulei para a próxima.\n`{error[:180]}`")
+        player.on_track_start, player.on_track_error = started, failed
+
+    @bot.tree.command(name="join", description="Entrar no seu canal de voz.")
+    async def join(interaction):
+        member = interaction.user
+        if not isinstance(member, discord.Member) or not member.voice: return await interaction.response.send_message("⚠️ Você precisa estar em um canal de voz.", ephemeral=True)
+        player = get_player(interaction.guild); configure(player, interaction.channel)
+        await player.ensure_connected(member.voice.channel); await player.start()
         await interaction.response.send_message(f"✅ Entrei em **{member.voice.channel.name}**.")
 
     @bot.tree.command(name="play", description="Toca uma música do YouTube pelo nome ou URL.")
     @app_commands.describe(query="Nome da música ou URL do YouTube")
-    async def play(interaction: discord.Interaction, query: str):
-        await interaction.response.defer(thinking=True)
-        member = interaction.user
-        if not isinstance(member, discord.Member) or not member.voice or not member.voice.channel:
-            return await interaction.followup.send("⚠️ Você precisa estar em um canal de voz.")
-
-        player = get_player(interaction.guild)
-
-        # Auto-join the caller's voice channel and ensure the loop is running
-        await player.ensure_connected(member.voice.channel)
-        await player.start()
-
-        try:
-            track = await extract_track(query, requester=member)
-        except Exception as e:
-            return await interaction.followup.send(f"❌ Falha ao obter o áudio: `{e}`")
-
-        # Cancel any pending auto-disconnect due to new activity
-        await player._cancel_auto_disconnect()
-
-        # If idle (nothing playing and no current), it will start immediately
-        idle_now = not (player.voice_client and player.voice_client.is_playing()) and player.current is None
-
-        # Enqueue the track
-        await player.queue.put(track)
-        posicao = player.queue.qsize()
-
-        # Send localized (Portuguese) messages to Discord
-        if idle_now:
-            embed = build_now_playing_embed(track)
-            await interaction.followup.send(embed=embed)
-        else:
-            await interaction.followup.send(
-                f"🎶 **Fila:** {track.display_title()} • adicionado por {member.mention}\n"
-                f"📀 Posição na fila: {posicao}"
-            )
+    async def play(interaction, query: str):
+        await interaction.response.defer(thinking=True); member = interaction.user
+        if not isinstance(member, discord.Member) or not member.voice: return await interaction.followup.send("⚠️ Você precisa estar em um canal de voz.", ephemeral=True)
+        player = get_player(interaction.guild); configure(player, interaction.channel)
+        await player.ensure_connected(member.voice.channel); await player.start()
+        try: track = await extract_track(query, requester=member)
+        except Exception as e: return await interaction.followup.send(f"❌ Não encontrei essa música: `{str(e)[:180]}`", ephemeral=True)
+        await player._cancel_auto_disconnect(); idle = player.current is None and not player.voice_client.is_playing(); wait = player.estimated_wait()
+        position = await player.enqueue(track)
+        if idle: await interaction.followup.send("🔎 Música encontrada — preparando…", ephemeral=True)
+        else: await interaction.followup.send(embed=queued_embed(track, position, wait))
 
     @bot.tree.command(name="pause", description="Pausar reprodução.")
-    async def pause(interaction: discord.Interaction):
-        player = get_player(interaction.guild)
-        if not player.voice_client or not player.voice_client.is_connected():
-            return await interaction.response.send_message("⚠️ Não estou em um canal de voz.", ephemeral=True)
-        if player.voice_client.is_paused():
-            return await interaction.response.send_message("⏸️ Já está pausado.", ephemeral=True)
-        if not player.voice_client.is_playing():
-            return await interaction.response.send_message("ℹ️ Nada tocando no momento.", ephemeral=True)
-        player.voice_client.pause()
-        await interaction.response.send_message("⏸️ Pausado.")
-
+    async def pause(interaction):
+        player = get_player(interaction.guild); await interaction.response.send_message("⏸️ Pausado." if player.pause() else "ℹ️ Nada tocando.", ephemeral=True)
     @bot.tree.command(name="resume", description="Retomar reprodução.")
-    async def resume(interaction: discord.Interaction):
-        player = get_player(interaction.guild)
-        if not player.voice_client or not player.voice_client.is_connected():
-            return await interaction.response.send_message("⚠️ Não estou em um canal de voz.", ephemeral=True)
-        if not player.voice_client.is_paused():
-            return await interaction.response.send_message("ℹ️ A reprodução não está pausada.", ephemeral=True)
-        player.voice_client.resume()
-        await interaction.response.send_message("▶️ Retomado.")
-
-    @bot.tree.command(name="skip", description="Pular a música atual e mostrar a nova tocando.")
-    async def skip(interaction: discord.Interaction):
-        """
-        Stop the current track and wait briefly for the next one to start,
-        then send the same 'Now playing' embed used by /nowplaying.
-        """
-        await interaction.response.defer(thinking=True)
-
-        player = get_player(interaction.guild)
-        if not player.voice_client or not player.voice_client.is_connected():
-            return await interaction.followup.send("⚠️ Não estou em um canal de voz.")
-        if not (player.voice_client.is_playing() or player.current or player.queue.qsize() > 0):
-            return await interaction.followup.send("ℹ️ Nada para pular.")
-
-        # Stop current (this triggers the loop to pick the next if any)
-        if player.voice_client.is_playing():
-            player.voice_client.stop()
-
-        # Wait up to ~3s for the next to actually start
-        next_started = None
-        for _ in range(30):  # 30 * 0.1s = 3 seconds
-            await asyncio.sleep(0.1)
-            if player.current and player.voice_client and player.voice_client.is_playing():
-                next_started = player.current
-                break
-
-        if next_started:
-            embed = build_now_playing_embed(next_started)
-            return await interaction.followup.send(embed=embed)
-
-        # If it didn't start yet (empty queue or delay), report the state
-        if player.queue.qsize() == 0:
-            await interaction.followup.send("⏭️ Pulada. A fila está vazia no momento.")
-        else:
-            # Peek the next item just for user information
-            prox = player.snapshot_queue()[0]
-            await interaction.followup.send(
-                "⏭️ Pulada. A próxima faixa será reproduzida em instantes:\n"
-                f"🎶 **Fila:** {prox.display_title()} • por {prox.requester.mention}"
-            )
-
+    async def resume(interaction):
+        player = get_player(interaction.guild); await interaction.response.send_message("▶️ Retomado." if player.resume() else "ℹ️ A reprodução não está pausada.", ephemeral=True)
+    @bot.tree.command(name="skip", description="Pular a música atual.")
+    async def skip(interaction):
+        player = get_player(interaction.guild); await interaction.response.send_message("⏭️ Música pulada." if player.skip() else "ℹ️ Nada para pular.", ephemeral=True)
     @bot.tree.command(name="stop", description="Parar e limpar a fila.")
-    async def stop_cmd(interaction: discord.Interaction):
-        player = get_player(interaction.guild)
-        cleared = 0
-        if player.voice_client and player.voice_client.is_playing():
-            player.voice_client.stop()
-        while not player.queue.empty():
-            try:
-                player.queue.get_nowait()
-                player.queue.task_done()
-                cleared += 1
-            except Exception:
-                break
-        # Schedule auto-leave after clearing
-        await player._cancel_auto_disconnect()
-        await player._schedule_auto_disconnect()
-        await interaction.response.send_message(f"⏹️ Parado. Fila limpa ({cleared} itens).")
-
+    async def stop_cmd(interaction):
+        player = get_player(interaction.guild); count = player.clear_queue(); player.skip()
+        await interaction.response.send_message(f"⏹️ Parado. {count} faixa(s) removida(s).")
     @bot.tree.command(name="leave", description="Sair do canal e resetar o player.")
-    async def leave(interaction: discord.Interaction):
-        player = get_player(interaction.guild)
-        await player.stop()
-        await interaction.response.send_message("👋 Saí do canal e resetei o player.")
+    async def leave(interaction): await get_player(interaction.guild).stop(); await interaction.response.send_message("👋 Saí do canal e resetei o player.")
+    @bot.tree.command(name="queue", description="Mostrar a fila paginada.")
+    async def show_queue(interaction):
+        player = get_player(interaction.guild); await interaction.response.send_message(embed=queue_embed(player), view=QueueView(player))
 
-    @bot.tree.command(name="queue", description="Mostrar a fila.")
-    async def show_queue(interaction: discord.Interaction):
+    @bot.tree.command(name="remove", description="Remover uma música da fila.")
+    async def remove(interaction, position: app_commands.Range[int, 1]):
+        try: track = get_player(interaction.guild).remove(position); await interaction.response.send_message(f"🗑️ Removida: **{track.title}**")
+        except IndexError: await interaction.response.send_message("⚠️ Essa posição não existe na fila.", ephemeral=True)
+    @bot.tree.command(name="move", description="Mover uma música para outra posição.")
+    async def move(interaction, origem: app_commands.Range[int, 1], destino: app_commands.Range[int, 1]):
+        try: track = get_player(interaction.guild).move(origem, destino); await interaction.response.send_message(f"↕️ **{track.title}** movida para a posição `{destino}`.")
+        except IndexError: await interaction.response.send_message("⚠️ Uma das posições não existe.", ephemeral=True)
+    @bot.tree.command(name="shuffle", description="Embaralhar a fila.")
+    async def shuffle(interaction):
+        count = get_player(interaction.guild).shuffle(); await interaction.response.send_message(f"🔀 {count} faixa(s) embaralhada(s).")
+    @bot.tree.command(name="clear", description="Limpar as próximas músicas sem parar a atual.")
+    async def clear(interaction):
+        count = get_player(interaction.guild).clear_queue(); await interaction.response.send_message(f"🧹 {count} faixa(s) removida(s) da fila.")
+    @bot.tree.command(name="loop", description="Repetir a música atual ou toda a fila.")
+    @app_commands.choices(modo=[app_commands.Choice(name="Desligado", value="off"), app_commands.Choice(name="Música atual", value="track"), app_commands.Choice(name="Fila inteira", value="queue")])
+    async def loop(interaction, modo: app_commands.Choice[str]):
+        get_player(interaction.guild).set_loop_mode(modo.value); await interaction.response.send_message(f"🔁 Loop definido como **{modo.name.lower()}**.")
+    @bot.tree.command(name="history", description="Mostrar as últimas músicas reproduzidas.")
+    async def history(interaction):
+        rows = storage.history(interaction.guild.id, 15)
+        if not rows: return await interaction.response.send_message("📭 O histórico ainda está vazio.", ephemeral=True)
+        lines = [f"`{i:02}` [**{row['title'][:70]}**]({row['webpage_url']}) · <@{row['requester_id']}>" for i, row in enumerate(rows, 1)]
+        emb = discord.Embed(title="🕘 Histórico de reprodução", description="\n".join(lines), color=0x5865F2); emb.set_footer(text="Últimas 15 músicas • o histórico mantém até 100")
+        await interaction.response.send_message(embed=emb)
+    @bot.tree.command(name="nowplaying", description="Mostrar a música atual e os controles.")
+    async def now_playing(interaction):
         player = get_player(interaction.guild)
-        lines: List[str] = []
-        if player.current:
-            lines.append(f"**Tocando agora:** {player.current.display_title()} • por {player.current.requester.mention}")
-        else:
-            lines.append("**Nada tocando agora.**")
-
-        if player.queue.qsize() == 0:
-            lines.append("_Fila vazia._")
-        else:
-            pending = player.snapshot_queue()
-            lst = []
-            for idx, t in enumerate(pending, start=1):
-                lst.append(f"{idx}. {t.display_title()} • por {t.requester.mention}")
-            lines.append("\n".join(lst[:20]))
-            if len(pending) > 20:
-                lines.append(f"... e mais {len(pending) - 20} itens.")
-        await interaction.response.send_message("\n".join(lines))
-
-    @bot.tree.command(name="nowplaying", description="Mostrar a música atual.")
-    async def now_playing(interaction: discord.Interaction):
-        player = get_player(interaction.guild)
-        if player.current:
-            embed = build_now_playing_embed(player.current)
-            await interaction.response.send_message(embed=embed)
-        else:
-            await interaction.response.send_message("ℹ️ Nada tocando no momento.")
+        if not player.current: return await interaction.response.send_message("ℹ️ Nada tocando no momento.", ephemeral=True)
+        await interaction.response.send_message(embed=now_embed(player), view=PlayerControls(player))

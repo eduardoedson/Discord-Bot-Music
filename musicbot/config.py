@@ -22,6 +22,7 @@ def _parse_int(env_val: str | None, default: int) -> int:
 
 # Auto disconnect seconds after queue finishes (0 disables auto-leave)
 AUTO_DISCONNECT_SECONDS = _parse_int(os.getenv("AUTO_DISCONNECT_SECONDS"), 180)
+DATABASE_PATH = os.getenv("DATABASE_PATH", "data/musicbot.db")
 
 # yt-dlp options for resolving a directly playable audio stream.
 # Let yt-dlp select the current supported YouTube clients automatically;

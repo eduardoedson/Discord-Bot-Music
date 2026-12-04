@@ -5,6 +5,8 @@ services:
     restart: unless-stopped
     env_file:
       - .env
+    volumes:
+      # Keeps queues, history and guild settings across container rebuilds.
+      - ./data:/app/data
     # Uncomment to provide a yt-dlp cookies file (set YTDLP_COOKIES=/app/cookies.txt in .env)
-    # volumes:
     #   - ./cookies.txt:/app/cookies.txt:ro
