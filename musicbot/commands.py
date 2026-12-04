@@ -50,17 +50,44 @@ def register_commands(bot: discord.Client):
 
     def now_embed(player):
         track = player.current
-        next_track = player.snapshot_queue()[0] if player.queue.qsize() else None
-        emb = discord.Embed(title=track.title, url=track.webpage_url,
-                            description=f"**{track.uploader or 'Canal desconhecido'}**",
-                            color=0x57F287, timestamp=utcnow())
-        emb.set_author(name="Tocando agora")
-        emb.add_field(name="Duração", value=f"`{fmt_duration(track.duration)}`", inline=True)
-        emb.add_field(name="Fila", value=f"`{player.queue.qsize()}` música(s)", inline=True)
-        emb.add_field(name="Próxima", value=(next_track.title[:35] + "…" if next_track and len(next_track.title) > 35
-                                              else next_track.title if next_track else "Nenhuma"), inline=True)
+        queue = player.snapshot_queue()
+        paused = bool(player.voice_client and player.voice_client.is_paused())
+        channel = getattr(getattr(player.voice_client, "channel", None), "name", None)
+        status = "Pausado" if paused else "Tocando agora"
+
+        title = track.title if len(track.title) <= 250 else track.title[:247] + "..."
+        emb = discord.Embed(title=title, url=track.webpage_url,
+                            description=track.uploader or "Canal desconhecido",
+                            color=0x4E5058 if paused else 0x1DB954)
+        bot_icon = bot.user.display_avatar.url if bot.user else None
+        emb.set_author(name=f"{status} em {channel}" if channel else status, icon_url=bot_icon)
+
+        # Estimated end time, shown as a Discord relative timestamp
+        if paused:
+            ends = "Em pausa"
+        elif track.duration:
+            remaining = max(0, track.duration - player.elapsed())
+            ends = f"<t:{int(time.time() + remaining)}:R>"
+        else:
+            ends = "Ao vivo"
+
+        emb.add_field(name="Duração", value=fmt_duration(track.duration), inline=True)
+        emb.add_field(name="Termina", value=ends, inline=True)
+        emb.add_field(name="Na fila", value=f"{len(queue)} música(s)", inline=True)
+
+        if queue:
+            nxt = queue[0]
+            nxt_title = nxt.title if len(nxt.title) <= 60 else nxt.title[:57] + "..."
+            extra = f" · +{len(queue) - 1} depois" if len(queue) > 1 else ""
+            up_next = f"[{nxt_title}]({nxt.webpage_url}) · {fmt_duration(nxt.duration)}{extra}"
+        else:
+            up_next = "Nada na fila. Use /play para adicionar."
+        emb.add_field(name="A seguir", value=up_next, inline=False)
+
         if track.thumbnail: emb.set_image(url=track.thumbnail)
-        emb.set_footer(text=f"Pedido por {track.requester_name}", icon_url=avatar(track))
+        loop_labels = {"off": "Loop desligado", "track": "Repetindo a música", "queue": "Repetindo a fila"}
+        emb.set_footer(text=f"Pedido por {track.requester_name} · {loop_labels.get(player.loop_mode, 'Loop desligado')}",
+                       icon_url=avatar(track))
         return emb
 
     def queued_embed(track, position, wait):
@@ -89,7 +116,7 @@ def register_commands(bot: discord.Client):
                 eta = f"<t:{int(time.time() + waits[idx])}:R>" if waits[idx] is not None else "sem previsão"
                 rows.append(f"`{idx+1:02}` [**{title}**]({track.webpage_url}) · `{fmt_duration(track.duration)}`\n　└ {track.requester.mention} · começa {eta}")
             emb.add_field(name=f"A seguir · {len(pending)} faixa(s)", value="\n".join(rows), inline=False)
-        else: emb.add_field(name="A seguir", value="Fila vazia — use `/play` para adicionar uma música.", inline=False)
+        else: emb.add_field(name="A seguir", value="Fila vazia. Use `/play` para adicionar uma música.", inline=False)
         labels = {"off": "desligado", "track": "música", "queue": "fila"}
         emb.set_footer(text=f"Página {page+1}/{pages} • Loop: {labels[player.loop_mode]}")
         return emb
@@ -115,11 +142,16 @@ def register_commands(bot: discord.Client):
         return QueueView(player) if player.queue.qsize() > 6 else None
 
     class PlayerControls(discord.ui.View):
-        def __init__(self, player): super().__init__(timeout=900); self.player = player
-        @discord.ui.button(label="Pausar / continuar", style=discord.ButtonStyle.secondary)
+        def __init__(self, player): super().__init__(timeout=900); self.player = player; self.sync()
+        def sync(self):
+            paused = bool(self.player.voice_client and self.player.voice_client.is_paused())
+            self.toggle.label = "Continuar" if paused else "Pausar"
+            self.toggle.style = discord.ButtonStyle.success if paused else discord.ButtonStyle.secondary
+        @discord.ui.button(label="Pausar", style=discord.ButtonStyle.secondary)
         async def toggle(self, interaction, button):
             if not await same_voice(interaction, self.player): return
             self.player.resume() if self.player.voice_client.is_paused() else self.player.pause()
+            self.sync()
             await interaction.response.edit_message(embed=now_embed(self.player), view=self)
         @discord.ui.button(label="Pular", style=discord.ButtonStyle.secondary)
         async def skip_button(self, interaction, button):
@@ -164,6 +196,7 @@ def register_commands(bot: discord.Client):
                     while player.current is track:
                         await asyncio.sleep(10)
                         if player.current is not track: break
+                        controls.sync()
                         try: await message.edit(embed=now_embed(player), view=controls)
                         except (discord.NotFound, discord.Forbidden): break
                 bot.loop.create_task(update_progress())
@@ -193,7 +226,7 @@ def register_commands(bot: discord.Client):
         except Exception as e: return await interaction.followup.send(f"❌ Não encontrei essa música: `{str(e)[:180]}`", ephemeral=True)
         await player._cancel_auto_disconnect(); idle = player.current is None and not player.voice_client.is_playing(); wait = player.estimated_wait()
         position = await player.enqueue(track)
-        if idle: await interaction.followup.send("🔎 Música encontrada — preparando…", ephemeral=True)
+        if idle: await interaction.followup.send("🔎 Música encontrada, preparando…", ephemeral=True)
         else: await interaction.followup.send(embed=queued_embed(track, position, wait))
 
     @bot.tree.command(name="pause", description="Pausar reprodução.")
