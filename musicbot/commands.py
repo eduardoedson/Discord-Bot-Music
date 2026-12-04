@@ -37,16 +37,15 @@ def register_commands(bot: discord.Client):
 
     def avatar(track): return getattr(getattr(track.requester, "display_avatar", None), "url", None)
 
-    def progress(player):
-        track, elapsed = player.current, player.elapsed()
+    def progress(player, size=16):
+        track = player.current
         if not track: return ""
-        duration = track.duration or 0
-        if duration:
-            elapsed = min(elapsed, duration)
-            percent = min(100, int(elapsed / duration * 100))
-        else: percent = 0
-        state = "Pausado" if player.voice_client and player.voice_client.is_paused() else "Reproduzindo"
-        return f"**{state}** · `{fmt_duration(elapsed)} / {fmt_duration(track.duration)}` · {percent}%"
+        if not track.duration:
+            return "**AO VIVO**  " + "▰" * size
+        elapsed = min(player.elapsed(), track.duration)
+        filled = round(elapsed / track.duration * size)
+        bar = "▰" * filled + "▱" * (size - filled)
+        return f"**{fmt_duration(elapsed)}**  {bar}  **{fmt_duration(track.duration)}**"
 
     def now_embed(player):
         track = player.current
@@ -62,18 +61,7 @@ def register_commands(bot: discord.Client):
         bot_icon = bot.user.display_avatar.url if bot.user else None
         emb.set_author(name=f"{status} em {channel}" if channel else status, icon_url=bot_icon)
 
-        # Estimated end time, shown as a Discord relative timestamp
-        if paused:
-            ends = "Em pausa"
-        elif track.duration:
-            remaining = max(0, track.duration - player.elapsed())
-            ends = f"<t:{int(time.time() + remaining)}:R>"
-        else:
-            ends = "Ao vivo"
-
-        emb.add_field(name="Duração", value=fmt_duration(track.duration), inline=True)
-        emb.add_field(name="Termina", value=ends, inline=True)
-        emb.add_field(name="Na fila", value=f"{len(queue)} música(s)", inline=True)
+        emb.add_field(name="\u200b", value=progress(player), inline=False)
 
         if queue:
             nxt = queue[0]
