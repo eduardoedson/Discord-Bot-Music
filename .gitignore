@@ -9,3 +9,5 @@ __pycache__/
 .cookies
 data/*.db
 data/*.db-*
+cookies/
+cookies.txt
